@@ -1,0 +1,529 @@
+---
+title: "Unsupervised identification of expression-based subgroups in TCGA Breast cancer samples"
+author: "Your name"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: readable
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(knitr)
+library(DESeq2)
+library(matrixStats)
+library(WGCNA)
+library(pathview)
+library(pheatmap)
+library(grid)
+
+options(stringsAsFactors = FALSE)
+```
+
+# Abstract
+
+Breast cancer is transcriptionally heterogeneous, and unsupervised analysis can be used to identify molecular patterns without using predefined subtype labels. In this project, TCGA RNA-seq count data were filtered, variance-stabilized, and analysed using principal component analysis (PCA) and weighted gene co-expression network analysis (WGCNA). WGCNA detected co-expression modules among the most variable genes, and samples were clustered based on module eigengene activity. To choose modules for downstream biological interpretation in a more systematic way, top hub genes from all non-grey WGCNA modules were exported to Enrichr. The brown module showed the strongest and most coherent enrichment signal, dominated by cell-cycle and mitotic processes, while the yellow module was enriched for estrogen-response and luminal-related terms. Pathview visualization of the KEGG cell-cycle pathway was then used to investigate the strongest KEGG result. Overall, the analysis suggests that unsupervised WGCNA recovered biologically meaningful transcriptional programs in TCGA Breast cancer samples.
+
+# Introduction
+
+Gene expression data can reveal biological differences between tumors that are not obvious from labels alone. In Breast cancer, important heterogeneity is often reflected in transcriptional programs related to proliferation, hormone receptor signaling, immune activity, stromal composition, and differentiation state. Instead of predicting known cancer labels, this project uses an unsupervised approach to ask whether RNA-seq profiles from TCGA Breast cancer samples contain internal structure that can be interpreted biologically.
+
+The main aim was to identify expression-based structure in Breast cancer samples using PCA and WGCNA, then interpret WGCNA modules using hub genes, Enrichr GO/KEGG enrichment, and pathway visualization with pathview. To avoid selecting modules only by visual inspection, all non-grey WGCNA modules were screened using Enrichr before selecting a KEGG pathway for pathview.
+
+# Methods
+
+## Data loading and Breast cancer subset
+
+```{r data-loading, message=FALSE, warning=FALSE}
+# Load the TCGA count matrix and cancer-type labels.
+# counts is expected to have genes as rows and samples as columns.
+# classes contains the cancer type label for each sample.
+load("TCGA.RData")
+
+# Summarise the available cancer types.
+# Column names are set manually to avoid rename conflicts between packages.
+cancer_type_table <- as.data.frame(table(classes))
+colnames(cancer_type_table) <- c("Cancer type", "Number of samples")
+
+# Use Breast cancer only for the unsupervised within-cancer analysis.
+cancer_type <- "Breast"
+idx <- classes == cancer_type
+
+counts_sub <- counts[, idx]
+classes_sub <- droplevels(classes[idx])
+
+# Record basic dimensions for reporting.
+n_genes_start <- nrow(counts_sub)
+n_samples <- ncol(counts_sub)
+```
+
+## Filtering and VST normalization
+
+```{r filtering-normalisation, message=FALSE, warning=FALSE}
+# Remove genes with very low expression.
+# A gene is retained if it has at least 10 counts in at least 10% of samples.
+# For 200 Breast samples, this means expression >= 10 in at least 20 samples.
+min_count <- 10
+min_samples <- ceiling(0.10 * ncol(counts_sub))
+
+keep <- rowSums(counts_sub >= min_count) >= min_samples
+counts_filt <- counts_sub[keep, ]
+
+n_genes_filtered <- nrow(counts_filt)
+n_genes_removed <- sum(!keep)
+
+# Create a DESeq2 object for unsupervised normalization.
+# The design is ~ 1 because no predefined group labels are used here.
+coldata <- data.frame(
+  sample = colnames(counts_filt),
+  row.names = colnames(counts_filt)
+)
+
+dds <- DESeqDataSetFromMatrix(
+  countData = round(counts_filt),
+  colData = coldata,
+  design = ~ 1
+)
+
+# Variance-stabilizing transformation makes RNA-seq counts more suitable
+# for PCA, clustering, heatmaps, and WGCNA.
+vsd <- varianceStabilizingTransformation(dds, blind = TRUE)
+expr <- assay(vsd)
+```
+
+## Selection of variable genes and PCA
+
+```{r pca-analysis, message=FALSE, warning=FALSE}
+# WGCNA and PCA are focused on the most variable genes because genes with
+# almost constant expression contribute little to sample separation.
+gene_var <- rowVars(expr)
+
+var_table <- tibble(
+  gene = rownames(expr),
+  variance = gene_var
+) %>%
+  arrange(desc(variance))
+
+top_n <- 3000
+top_genes <- var_table %>%
+  slice_head(n = top_n) %>%
+  pull(gene)
+
+expr_var <- expr[top_genes, ]
+
+# PCA is performed on samples, so the expression matrix is transposed.
+pca <- prcomp(t(expr_var), scale. = TRUE)
+
+pca_df <- as.data.frame(pca$x) %>%
+  rownames_to_column("sample")
+
+pca_var <- summary(pca)$importance[2, ]
+pc1_percent <- round(100 * pca_var[1], 1)
+pc2_percent <- round(100 * pca_var[2], 1)
+
+# Store the unclustered PCA plot for the Results section.
+p_pca_unclustered <- ggplot(pca_df, aes(PC1, PC2)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  labs(
+    title = paste("PCA of", cancer_type, "samples"),
+    x = paste0("PC1: ", pc1_percent, "% variance"),
+    y = paste0("PC2: ", pc2_percent, "% variance")
+  ) +
+  theme_bw()
+```
+
+## WGCNA module detection
+
+```{r wgcna-modules, message=FALSE, warning=FALSE}
+# WGCNA expects rows to be samples and columns to be genes.
+datExpr <- t(expr_var)
+
+# Check for genes or samples with too many missing values.
+gsg <- goodSamplesGenes(datExpr, verbose = 0)
+if (!gsg$allOK) {
+  datExpr <- datExpr[gsg$goodSamples, gsg$goodGenes]
+}
+
+# Candidate powers are tested to choose a soft-thresholding power.
+# Power 4 was selected because it was the first power reaching approximate
+# scale-free topology fit above 0.8 while retaining reasonable connectivity.
+powers <- c(1:10, seq(12, 20, by = 2))
+sft <- pickSoftThreshold(datExpr, powerVector = powers, verbose = 0)
+
+sft_df <- tibble(
+  power = sft$fitIndices[, 1],
+  scale_free_R2 = -sign(sft$fitIndices[, 3]) * sft$fitIndices[, 2],
+  mean_connectivity = sft$fitIndices[, 5]
+)
+
+soft_power <- 4
+
+# Detect co-expression modules.
+# The grey module is treated as unassigned genes and is not interpreted biologically.
+net <- blockwiseModules(
+  datExpr,
+  power = soft_power,
+  TOMType = "unsigned",
+  minModuleSize = 30,
+  reassignThreshold = 0,
+  mergeCutHeight = 0.25,
+  numericLabels = TRUE,
+  pamRespectsDendro = FALSE,
+  saveTOMs = FALSE,
+  verbose = 0
+)
+
+module_colors <- labels2colors(net$colors)
+module_size_table <- tibble(module_color = module_colors) %>%
+  dplyr::count(module_color, name = "n_genes") %>%
+  arrange(desc(n_genes))
+```
+
+## Module eigengenes and sample clustering
+
+```{r module-eigengenes, message=FALSE, warning=FALSE}
+# Module eigengenes summarize the expression pattern of each module across samples.
+MEs <- net$MEs
+
+# Rename eigengenes from numeric labels to module colors.
+MEs_color <- MEs
+colnames(MEs_color) <- paste0(
+  "ME",
+  labels2colors(as.numeric(str_remove(colnames(MEs_color), "ME")))
+)
+MEs_color <- orderMEs(MEs_color)
+
+# Remove the grey module because it contains genes not assigned to a real module.
+MEs_real <- MEs_color[, colnames(MEs_color) != "MEgrey"]
+
+# Cluster samples based on module eigengene activity.
+# The input here is samples x module eigengenes, not samples x all genes.
+sample_dist_ME <- dist(MEs_real)
+sample_tree_ME <- hclust(sample_dist_ME, method = "ward.D2")
+
+# Four clusters gave interpretable group sizes and clear separation in PCA space.
+k_samples <- 4
+sample_clusters <- cutree(sample_tree_ME, k = k_samples)
+names(sample_clusters) <- rownames(MEs_real)
+sample_clusters <- factor(
+  sample_clusters,
+  labels = paste0("Cluster_", seq_len(k_samples))
+)
+
+sample_cluster_table <- as.data.frame(table(sample_clusters))
+colnames(sample_cluster_table) <- c("cluster", "n_samples")
+
+# Add cluster labels to the PCA dataframe.
+pca_df <- pca_df %>%
+  mutate(cluster = sample_clusters[sample])
+
+# Store clustered PCA plot for Results.
+p_pca_clusters <- ggplot(pca_df, aes(PC1, PC2, color = cluster)) +
+  geom_point(size = 2.5, alpha = 0.85) +
+  labs(
+    title = "PCA colored by WGCNA module-based sample clusters",
+    x = paste0("PC1: ", pc1_percent, "% variance"),
+    y = paste0("PC2: ", pc2_percent, "% variance"),
+    color = "Cluster"
+  ) +
+  theme_bw()
+
+# Store module eigengene heatmap for Results.
+# Rows are module eigengenes and columns are samples.
+annotation_col <- data.frame(Cluster = sample_clusters)
+rownames(annotation_col) <- rownames(MEs_real)
+
+module_eigengene_heatmap <- pheatmap(
+  t(MEs_real),
+  annotation_col = annotation_col,
+  scale = "row",
+  show_colnames = FALSE,
+  main = "WGCNA module eigengene activity across Breast samples",
+  silent = TRUE
+)
+```
+
+## Hub genes and Enrichr gene lists for all modules
+
+```{r hub-genes-all-modules, message=FALSE, warning=FALSE}
+# Create a table linking each gene to its WGCNA module.
+module_gene_table <- tibble(
+  gene = colnames(datExpr),
+  module_color = as.character(module_colors)
+)
+
+# Module membership is the correlation between each gene and each module eigengene.
+# Genes with high absolute module membership are representative hub genes.
+module_membership <- as.data.frame(cor(datExpr, MEs_color, use = "p")) %>%
+  rownames_to_column("gene")
+
+hub_table <- module_gene_table %>%
+  left_join(module_membership, by = "gene")
+
+# Read HGNC gene annotation to convert Ensembl IDs to readable symbols.
+gene_names <- read_tsv("genenames.org.txt", show_col_types = FALSE)
+
+gene_annotation <- gene_names %>%
+  select(
+    ensembl_id = `Ensembl gene ID`,
+    symbol = Symbol,
+    gene_name = Name
+  ) %>%
+  filter(!is.na(ensembl_id), ensembl_id != "") %>%
+  distinct(ensembl_id, .keep_all = TRUE)
+
+# Identify all real WGCNA modules. Grey is excluded because it represents
+# genes not confidently assigned to a biological module.
+modules_for_enrichr <- sort(unique(module_gene_table$module_color))
+modules_for_enrichr <- modules_for_enrichr[modules_for_enrichr != "grey"]
+
+# Extract the top 10 hub genes from every real module for a compact report table.
+top_hub_genes_all_modules <- map_dfr(
+  modules_for_enrichr,
+  function(module) {
+    module_col <- paste0("ME", module)
+    
+    if (!module_col %in% colnames(hub_table)) {
+      return(tibble())
+    }
+    
+    hub_table %>%
+      filter(module_color == module) %>%
+      mutate(
+        ensembl_id = str_remove(gene, "\\..*$"),
+        module_membership_value = abs(.data[[module_col]])
+      ) %>%
+      left_join(gene_annotation, by = "ensembl_id") %>%
+      arrange(desc(module_membership_value)) %>%
+      slice_head(n = 10) %>%
+      select(module_color, gene, symbol, gene_name, module_membership_value)
+  }
+)
+
+# Export top 50 hub genes from every real module for manual Enrichr analysis.
+# Each output file contains one gene symbol per line.
+for (module in modules_for_enrichr) {
+  module_col <- paste0("ME", module)
+  
+  if (!module_col %in% colnames(hub_table)) {
+    warning(paste("Skipping", module, "because", module_col, "was not found."))
+    next
+  }
+  
+  gene_symbols <- hub_table %>%
+    filter(module_color == module) %>%
+    mutate(
+      ensembl_id = str_remove(gene, "\\..*$"),
+      module_membership_value = abs(.data[[module_col]])
+    ) %>%
+    left_join(gene_annotation, by = "ensembl_id") %>%
+    arrange(desc(module_membership_value)) %>%
+    slice_head(n = 50) %>%
+    filter(!is.na(symbol), symbol != "") %>%
+    pull(symbol) %>%
+    unique()
+  
+  writeLines(gene_symbols, paste0("Enrichr_top50_", module, "_module.txt"))
+}
+
+# Create an empty Enrichr summary template if it does not already exist.
+# Fill this manually after running the top 50 genes from each module in Enrichr.
+# Suggested databases: GO Biological Process 2026 and KEGG 2021 Human.
+enrichr_template_file <- "enrichr_module_summary_template.csv"
+
+if (!file.exists(enrichr_template_file)) {
+  enrichr_template <- tibble(
+    module_color = modules_for_enrichr,
+    database = "GO Biological Process 2026 or KEGG 2021 Human",
+    top_term = "",
+    adjusted_p_value = NA_real_,
+    biological_theme = "",
+    pathway_id = "",
+    selected_for_pathview = FALSE
+  )
+  write.csv(enrichr_template, enrichr_template_file, row.names = FALSE)
+}
+
+# If a manually completed Enrichr summary exists, read it.
+# Otherwise, read the empty template so the report still knits.
+enrichr_summary_file <- "enrichr_module_summary.csv"
+
+if (file.exists(enrichr_summary_file)) {
+  enrichr_module_summary <- read_csv(enrichr_summary_file, show_col_types = FALSE)
+} else {
+  enrichr_module_summary <- read_csv(enrichr_template_file, show_col_types = FALSE)
+}
+```
+
+## Differential expression for pathview
+
+```{r pathview-input, message=FALSE, warning=FALSE}
+# Pathview was used after Enrichr screening to visualize the most relevant KEGG pathway.
+# In the current project, the brown module had the strongest KEGG signal for Cell Cycle.
+# The contrast below colors the pathway by expression difference in Cluster_2 vs all other samples.
+cluster2_status <- ifelse(
+  sample_clusters[colnames(counts_filt)] == "Cluster_2",
+  "Cluster_2",
+  "Other"
+)
+cluster2_status <- factor(cluster2_status, levels = c("Other", "Cluster_2"))
+
+coldata_cluster2 <- data.frame(
+  sample = colnames(counts_filt),
+  cluster2_status = cluster2_status,
+  row.names = colnames(counts_filt)
+)
+
+dds_cluster2 <- DESeqDataSetFromMatrix(
+  countData = round(counts_filt),
+  colData = coldata_cluster2,
+  design = ~ cluster2_status
+)
+
+dds_cluster2 <- DESeq(dds_cluster2)
+
+res_cluster2 <- results(
+  dds_cluster2,
+  contrast = c("cluster2_status", "Cluster_2", "Other")
+)
+
+res_cluster2_df <- as.data.frame(res_cluster2) %>%
+  rownames_to_column("gene") %>%
+  mutate(ensembl_id = str_remove(gene, "\\..*$"))
+
+# pathview can use Ensembl IDs directly when gene.idtype = "ENSEMBL".
+gene_data_ensembl <- res_cluster2_df$log2FoldChange
+names(gene_data_ensembl) <- res_cluster2_df$ensembl_id
+gene_data_ensembl <- gene_data_ensembl[!is.na(gene_data_ensembl)]
+
+# Default pathway selected from Enrichr KEGG results.
+selected_pathway_id <- "04110"
+selected_pathway_name <- "Cell cycle"
+pathview_suffix <- "Cluster2_vs_Other_cell_cycle"
+pathview_file <- paste0("hsa", selected_pathway_id, ".", pathview_suffix, ".png")
+
+# Run pathview only if the output plot is not already present.
+if (!file.exists(pathview_file)) {
+  pathview(
+    gene.data = gene_data_ensembl,
+    pathway.id = selected_pathway_id,
+    species = "hsa",
+    gene.idtype = "ENSEMBL",
+    out.suffix = pathview_suffix
+  )
+}
+```
+
+# Results
+
+## Data overview and preprocessing
+
+The TCGA dataset contained `r n_genes_start` genes for `r n_samples` Breast cancer samples before filtering. After removing low-expression genes, `r n_genes_filtered` genes remained and `r n_genes_removed` genes were removed. VST-normalized expression values from the top `r top_n` most variable genes were used for PCA and WGCNA.
+
+```{r cancer-type-table, echo=FALSE}
+kable(cancer_type_table, caption = "Cancer types available in the TCGA expression dataset.")
+```
+
+## PCA overview
+
+```{r show-pca-unclustered, echo=FALSE, fig.width=7, fig.height=5}
+p_pca_unclustered
+```
+
+The PCA showed that the Breast cancer samples did not form one completely uniform cloud. PC1 explained `r pc1_percent`% of the variance and PC2 explained `r pc2_percent`%. This suggested that the Breast samples contained internal expression variation that could be explored using unsupervised methods.
+
+## WGCNA detected co-expression modules
+
+```{r module-size-table, echo=FALSE}
+kable(module_size_table, caption = "WGCNA module sizes among the 3000 most variable genes.")
+```
+
+WGCNA identified several co-expression modules. The grey group was not interpreted biologically because it represents genes that were not confidently assigned to a module. Each non-grey module was then screened using Enrichr by exporting the top 50 hub genes ranked by module membership.
+
+## WGCNA module-based clusters separate in PCA space
+
+```{r sample-cluster-table, echo=FALSE}
+kable(sample_cluster_table, caption = "Sample sizes of WGCNA module-based clusters.")
+```
+
+```{r show-pca-clusters, echo=FALSE, fig.width=7, fig.height=5}
+p_pca_clusters
+```
+
+Clustering samples using WGCNA module eigengenes produced four sample groups. When these groups were projected onto the PCA plot, they separated clearly, indicating that the module-level expression patterns captured major axes of transcriptional variation among the Breast cancer samples.
+
+## Module eigengene heatmap
+
+```{r show-module-heatmap, echo=FALSE, fig.width=9, fig.height=6}
+grid::grid.newpage()
+grid::grid.draw(module_eigengene_heatmap$gtable)
+```
+
+The module eigengene heatmap showed that the four sample clusters had distinct module activity patterns. Several cluster-specific signals were visible, including high MEblue activity in Cluster_3. However, Cluster_2 showed a consistent multi-module pattern across many samples, with high brown and turquoise module activity and low yellow module activity. This motivated further inspection of modules associated with clear cluster-specific patterns, while the final module choice for pathway analysis was based on systematic Enrichr screening across all non-grey modules.
+
+## Hub-gene summary across modules
+
+```{r hub-summary-table, echo=FALSE}
+hub_summary_table <- top_hub_genes_all_modules %>%
+  group_by(module_color) %>%
+  summarise(
+    `Top hub genes` = paste(head(symbol, 5), collapse = ", "),
+    .groups = "drop"
+  ) %>%
+  arrange(module_color)
+
+kable(hub_summary_table, caption = "Representative hub genes from each non-grey WGCNA module.")
+```
+
+Hub genes provide an initial indication of what each module may represent. For example, the brown module contained genes involved in mitosis and cell-cycle progression, including CDC20, CENPA, TPX2, PLK1, and CDCA8. The yellow module contained luminal and estrogen-related Breast cancer markers such as ESR1, FOXA1, GATA3, XBP1, and MLPH.
+
+## Enrichr screening across all non-grey modules
+
+Top 50 hub genes from every non-grey WGCNA module were exported to Enrichr. The table below is filled from `enrichr_module_summary.csv` if that file exists. If only the template is present, fill the generated `enrichr_module_summary_template.csv` manually, save it as `enrichr_module_summary.csv`, and re-knit the report.
+
+```{r enrichr-summary-table, echo=FALSE}
+enrichr_module_summary_display <- enrichr_module_summary %>%
+  arrange(module_color, database)
+
+kable(
+  enrichr_module_summary_display,
+  caption = "Manual Enrichr summary for top hub genes from each non-grey WGCNA module."
+)
+```
+
+This module-wide Enrichr screen was used to avoid choosing a pathway only by visual inspection of hub genes. The brown module showed the strongest and most coherent enrichment, dominated by mitotic and cell-cycle terms. In KEGG, Cell Cycle was the strongest pathway for the brown module, so this module and pathway were selected for pathview visualization.
+
+## Pathview visualization of the selected KEGG pathway
+
+The KEGG `r selected_pathway_name` pathway (`hsa` `r selected_pathway_id`) was selected for pathview because it was the strongest KEGG result for the brown module in Enrichr. The pathview input was the log2 fold change from a DESeq2 comparison of Cluster_2 against all other Breast samples.
+
+```{r show-pathview, echo=FALSE, out.width="95%", fig.align="center"}
+pathview_candidates <- list.files(pattern = paste0("hsa", selected_pathway_id, ".*", pathview_suffix, ".*png$"))
+
+if (length(pathview_candidates) > 0) {
+  knitr::include_graphics(pathview_candidates[1])
+} else {
+  cat("Pathview image not found. Run the pathview chunk in the Methods section first.")
+}
+```
+
+The pathview plot showed increased expression of many cell-cycle genes in Cluster_2 compared with the other Breast samples. This supports the WGCNA and Enrichr results, where the brown module was enriched for mitotic chromosome segregation, spindle organization, and other proliferation-related processes.
+
+# Discussion
+
+This analysis used an unsupervised workflow to investigate expression heterogeneity within TCGA Breast cancer samples. PCA first showed that the samples had internal structure. WGCNA then identified co-expression modules, and clustering samples by module eigengenes revealed four expression-based groups that separated clearly in PCA space.
+
+To make the biological interpretation more systematic, hub genes from all non-grey WGCNA modules were screened using Enrichr. This avoided selecting modules only because individual hub genes looked interesting. The brown module showed the clearest and strongest enrichment signal, with GO and KEGG results dominated by cell-cycle and mitotic processes. This was consistent with its hub genes, including CDC20, PLK1, CCNB2, TPX2, and CENPA. Pathview analysis of the KEGG cell-cycle pathway further supported increased cell-cycle activity in Cluster_2.
+
+The yellow module also showed a clear biological interpretation, with hub genes such as ESR1, FOXA1, GATA3, and XBP1 and enrichment for estrogen-response terms. Together, these findings suggest that WGCNA recovered biologically meaningful transcriptional programs in Breast cancer, including proliferation and estrogen/luminal-related modules.
+
+There are several limitations. The analysis did not include external clinical subtype labels, so the clusters cannot be directly named as established Breast cancer subtypes without additional metadata. The Enrichr analysis was performed manually outside R using exported hub-gene lists, so the summary table depends on the manually entered Enrichr results. Only one KEGG pathway was visualized with pathview. Future work could connect these clusters and modules to clinical metadata such as receptor status, PAM50 subtype, tumor stage, or patient survival. Despite these limitations, the project shows that unsupervised co-expression analysis can identify coordinated transcriptional programs that reflect meaningful Breast cancer heterogeneity.
+
+# References
+
+- TCGA Research Network. The Cancer Genome Atlas.
+- Langfelder P, Horvath S. WGCNA: an R package for weighted correlation network analysis.
+- Love MI, Huber W, Anders S. Moderated estimation of fold change and dispersion for RNA-seq data with DESeq2.
+- Chen EY et al. Enrichr: interactive and collaborative HTML5 gene list enrichment analysis tool.
+- Luo W, Brouwer C. Pathview: an R/Bioconductor package for pathway-based data integration and visualization.
